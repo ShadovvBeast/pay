@@ -1,26 +1,71 @@
 /**
- * Payment Provider Registry
- * 
- * Central registry for all payment providers (AllPay + mobile money).
- * Handles provider lookup, routing, and availability checks.
+ * Mobile Money Provider Registry
+ *
+ * Single place that decides whether a mobile money payment can be collected:
+ *
+ *   1. MOBILE_MONEY_ENABLED=true          — the product feature switch
+ *   2. phone number → provider + country  — phoneRouter (prefix table)
+ *   3. provider credentials configured    — client.isAvailable()
+ *   4. country served by those creds      — client.supportedCountries
+ *
+ * Everything else (payment service, controllers, /providers) asks this
+ * registry instead of re-implementing those checks.
  */
 
 import type {
   PaymentProvider,
-  PaymentMethod,
   MobileMoneyProvider,
   MobileMoneyPaymentRequest,
   MobileMoneyPaymentResponse,
   MobileMoneyStatusResponse,
+  MobileMoneyStatusContext,
   MobileMoneyCallbackPayload,
   ProviderRouteResult,
 } from '../types/mobileMoney.js';
 import { mtnMomoClient } from './mtnMomo.js';
 import { airtelMoneyClient } from './airtelMoney.js';
 import { mpesaClient } from './mpesa.js';
-import { routeToProvider, getSupportedCountries, isMobileMoneyNumber } from './phoneRouter.js';
+import { routeToProvider, getSupportedCountries, hasValidLength } from './phoneRouter.js';
 
-// ─── Provider Registry ───────────────────────────────────────────────────────
+/**
+ * Country calling code assumed for local numbers such as 0772 123 456.
+ * Uganda is the launch market.
+ */
+const DEFAULT_COUNTRY_CODE = process.env.MOBILE_MONEY_DEFAULT_COUNTRY_CODE || '256';
+
+export const MOBILE_MONEY_PROVIDERS: readonly PaymentProvider[] = ['mtn_momo', 'airtel_money', 'mpesa'];
+
+export function isMobileMoneyProvider(provider: string | undefined | null): provider is PaymentProvider {
+  return !!provider && (MOBILE_MONEY_PROVIDERS as readonly string[]).includes(provider);
+}
+
+/** Why a phone number cannot be charged by mobile money right now. */
+export type MobileMoneyRouteError =
+  | 'MOBILE_MONEY_DISABLED'
+  | 'NO_PROVIDER_FOUND'
+  | 'INVALID_PHONE'
+  | 'PROVIDER_NOT_CONFIGURED'
+  | 'COUNTRY_NOT_SUPPORTED';
+
+/** A mobile money payment that was refused before or by the provider. */
+export class MobileMoneyError extends Error {
+  constructor(
+    readonly code: MobileMoneyRouteError | 'CURRENCY_NOT_SUPPORTED' | 'INVALID_AMOUNT' | 'PROVIDER_REJECTED',
+    message: string
+  ) {
+    super(message);
+    this.name = 'MobileMoneyError';
+  }
+
+  /** 4xx for anything the caller can fix or must wait for; 502 when the provider said no. */
+  get httpStatus(): number {
+    return this.code === 'PROVIDER_REJECTED' ? 502 : 422;
+  }
+}
+
+export type MobileMoneyRouteResolution =
+  | { ok: true; route: ProviderRouteResult; client: MobileMoneyProvider }
+  | { ok: false; code: MobileMoneyRouteError; message: string; route?: ProviderRouteResult };
 
 class ProviderRegistry {
   private providers: Map<PaymentProvider, MobileMoneyProvider> = new Map();
@@ -31,109 +76,78 @@ class ProviderRegistry {
     this.providers.set('mpesa', mpesaClient);
   }
 
-  /**
-   * Get a specific mobile money provider client.
-   */
+  /** Feature switch. Mobile money stays "coming soon" until this is set. */
+  isEnabled(): boolean {
+    return process.env.MOBILE_MONEY_ENABLED === 'true';
+  }
+
   getProvider(provider: PaymentProvider): MobileMoneyProvider | undefined {
     return this.providers.get(provider);
   }
 
   /**
-   * Route a phone number to the appropriate provider and return routing info.
-   * Returns null if the phone number doesn't match any mobile money provider.
+   * Resolve a phone number to a provider that can actually collect from it,
+   * or explain why it cannot. This is the only routing entry point.
    */
-  routePayment(phone: string, defaultCountryCode?: string): ProviderRouteResult | null {
-    return routeToProvider(phone, defaultCountryCode);
+  resolve(phone: string, defaultCountryCode: string = DEFAULT_COUNTRY_CODE): MobileMoneyRouteResolution {
+    if (!this.isEnabled()) {
+      return { ok: false, code: 'MOBILE_MONEY_DISABLED', message: 'Mobile money payments are not available yet' };
+    }
+
+    const route = routeToProvider(phone, defaultCountryCode);
+    if (!route) {
+      return { ok: false, code: 'NO_PROVIDER_FOUND', message: 'This phone number is not on a supported mobile money network' };
+    }
+
+    if (!hasValidLength(route)) {
+      return { ok: false, code: 'INVALID_PHONE', message: `${route.normalizedPhone} is not a valid ${route.country} mobile number`, route };
+    }
+
+    const client = this.providers.get(route.provider);
+    if (!client || !client.isAvailable()) {
+      return {
+        ok: false,
+        code: 'PROVIDER_NOT_CONFIGURED',
+        message: `${client?.displayName ?? route.provider} is not available yet`,
+        route,
+      };
+    }
+
+    if (!client.supportedCountries.has(route.country)) {
+      return {
+        ok: false,
+        code: 'COUNTRY_NOT_SUPPORTED',
+        message: `${client.displayName} is not available in ${route.country} yet`,
+        route,
+      };
+    }
+
+    return { ok: true, route, client };
   }
 
-  /**
-   * Request a mobile money payment, auto-routing by phone number.
-   * 
-   * @param request - Payment request with customer phone
-   * @param forceProvider - Override auto-routing with a specific provider
-   */
+  /** Send the payment prompt through an already-resolved route. */
   async requestPayment(
-    request: MobileMoneyPaymentRequest,
-    forceProvider?: PaymentProvider
-  ): Promise<MobileMoneyPaymentResponse & { provider: PaymentProvider; paymentMethod: PaymentMethod }> {
-    let targetProvider: PaymentProvider;
-    let paymentMethod: PaymentMethod;
-
-    if (forceProvider) {
-      targetProvider = forceProvider;
-      paymentMethod = forceProvider as PaymentMethod;
-    } else {
-      const route = this.routePayment(request.customerPhone);
-      if (!route) {
-        return {
-          success: false,
-          providerTransactionId: '',
-          status: 'failed',
-          error: `No mobile money provider found for phone number: ${request.customerPhone}`,
-          errorCode: 'NO_PROVIDER_FOUND',
-          provider: 'mtn_momo', // placeholder
-          paymentMethod: 'mobile_money',
-        };
-      }
-      targetProvider = route.provider;
-      paymentMethod = route.paymentMethod;
-    }
-
-    const client = this.providers.get(targetProvider);
-    if (!client) {
-      return {
-        success: false,
-        providerTransactionId: '',
-        status: 'failed',
-        error: `Provider ${targetProvider} is not registered`,
-        errorCode: 'PROVIDER_NOT_REGISTERED',
-        provider: targetProvider,
-        paymentMethod,
-      };
-    }
-
-    if (!client.isAvailable()) {
-      return {
-        success: false,
-        providerTransactionId: '',
-        status: 'failed',
-        error: `Provider ${client.displayName} is not configured. Please set the required environment variables.`,
-        errorCode: 'PROVIDER_NOT_CONFIGURED',
-        provider: targetProvider,
-        paymentMethod,
-      };
-    }
-
-    const response = await client.requestPayment(request);
-    return {
-      ...response,
-      provider: targetProvider,
-      paymentMethod,
-    };
+    resolution: Extract<MobileMoneyRouteResolution, { ok: true }>,
+    request: MobileMoneyPaymentRequest
+  ): Promise<MobileMoneyPaymentResponse> {
+    return resolution.client.requestPayment(request);
   }
 
   /**
-   * Check payment status with a specific provider.
+   * Ask the provider for the authoritative status. Throws if the provider
+   * cannot be reached or does not know the outcome yet; callers must then
+   * leave the transaction untouched.
    */
   async getPaymentStatus(
     provider: PaymentProvider,
-    providerTransactionId: string
+    providerTransactionId: string,
+    context?: MobileMoneyStatusContext
   ): Promise<MobileMoneyStatusResponse> {
     const client = this.providers.get(provider);
-    if (!client) {
-      return {
-        status: 'failed',
-        providerTransactionId,
-        error: `Provider ${provider} is not registered`,
-      };
-    }
-
-    return client.getPaymentStatus(providerTransactionId);
+    if (!client) throw new Error(`Provider ${provider} is not registered`);
+    return client.getPaymentStatus(providerTransactionId, context);
   }
 
-  /**
-   * Parse a callback/webhook payload from a specific provider.
-   */
   parseCallback(
     provider: PaymentProvider,
     payload: Record<string, any>,
@@ -144,37 +158,36 @@ class ProviderRegistry {
     return client.parseCallback(payload, headers);
   }
 
-  /**
-   * Check if a phone number can be routed to a mobile money provider.
-   */
-  isMobileMoneyNumber(phone: string, defaultCountryCode?: string): boolean {
-    return isMobileMoneyNumber(phone, defaultCountryCode);
-  }
-
-  /**
-   * Get all available (configured) providers.
-   */
-  getAvailableProviders(): Array<{ provider: PaymentProvider; displayName: string; available: boolean }> {
+  /** Providers and whether this deployment can use them. */
+  getAvailableProviders(): Array<{ provider: PaymentProvider; displayName: string; available: boolean; countries: string[] }> {
+    const enabled = this.isEnabled();
     return Array.from(this.providers.entries()).map(([key, client]) => ({
       provider: key,
       displayName: client.displayName,
-      available: client.isAvailable(),
+      available: enabled && client.isAvailable(),
+      countries: Array.from(client.supportedCountries),
     }));
   }
 
   /**
-   * Get supported countries and their providers.
+   * Countries where mobile money can be collected *today* — not every country
+   * in the prefix table, only those served by an enabled, configured provider.
    */
   getSupportedCountries() {
-    return getSupportedCountries();
+    if (!this.isEnabled()) return [];
+    return getSupportedCountries()
+      .map(c => ({
+        ...c,
+        providers: c.providers.filter(p => {
+          const client = this.providers.get(p);
+          return !!client && client.isAvailable() && client.supportedCountries.has(c.country);
+        }),
+      }))
+      .filter(c => c.providers.length > 0);
   }
 
-  /**
-   * Health check all providers.
-   */
   async healthCheckAll(): Promise<Record<PaymentProvider, boolean>> {
     const results: Record<string, boolean> = {};
-
     for (const [key, client] of this.providers) {
       try {
         results[key] = await client.healthCheck();
@@ -182,10 +195,8 @@ class ProviderRegistry {
         results[key] = false;
       }
     }
-
     return results as Record<PaymentProvider, boolean>;
   }
 }
 
-// Export singleton
 export const providerRegistry = new ProviderRegistry();

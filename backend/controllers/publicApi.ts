@@ -2,6 +2,7 @@ import { Elysia, t } from 'elysia';
 import { apiKeyAuth, logApiUsage, requirePermission } from '../middleware/apiAuth.js';
 import { paymentService } from '../services/payment.js';
 import { regionalCurrency } from '../services/regionalCurrency.js';
+import { MobileMoneyError } from '../services/providerRegistry.js';
 import { userRepository } from '../services/repository.js';
 import type { 
   PublicCreatePaymentRequest,
@@ -170,11 +171,18 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
         return errorResponse;
       }
 
+      // The key decides the rail: a card key always takes cards (a customerPhone
+      // is just contact info), a mobile_money key always uses mobile money.
+      const effectiveMethod: 'card' | 'mobile_money' = keyMethod === 'mobile_money' ? 'mobile_money' : 'card';
+
       // Use user's currency if not specified. When a customerCountry is given,
-      // route the currency regionally (IL => ILS, else UGX).
-      const currency = paymentData.currency || (paymentData.customerCountry
-        ? regionalCurrency(paymentData.customerCountry)
-        : currentUser.merchantConfig.currency);
+      // route the currency regionally (IL => ILS, else UGX). Mobile money takes
+      // its currency from the customer's network, so no merchant default there.
+      const currency = paymentData.currency || (effectiveMethod === 'mobile_money'
+        ? undefined
+        : paymentData.customerCountry
+          ? regionalCurrency(paymentData.customerCountry)
+          : currentUser.merchantConfig.currency);
       
       // Use user's language if not specified
       const language = paymentData.language || currentUser.merchantConfig.language;
@@ -244,7 +252,7 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
         currency: currency,
         language: language,
         description: paymentData.description,
-        paymentMethod: paymentData.paymentMethod || 'auto',
+        paymentMethod: effectiveMethod,
         lineItems: paymentData.lineItems,
         customerEmail: paymentData.customerEmail,
         customerName: paymentData.customerName,
@@ -291,6 +299,10 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
       console.error('Public API payment creation error:', error);
       
       // Handle specific error types
+      if (error instanceof MobileMoneyError) {
+        set.status = error.httpStatus;
+        return { error: { code: error.code, message: error.message, type: 'invalid_request' }, timestamp: new Date().toISOString(), requestId };
+      }
       if (error instanceof Error) {
         if (/^(Invalid |Unsupported card currency)/.test(error.message)) {
           set.status = 400;
@@ -339,7 +351,8 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
     }
   }, {
     body: t.Object({
-      amount: t.Number({ minimum: 0.01, maximum: 999999.99 }),
+      // Sanity cap only; per-rail limits are enforced in paymentService.
+      amount: t.Number({ minimum: 0.01, maximum: 100000000 }),
       currency: t.Optional(t.String({ pattern: '^[A-Z]{3}$' })),
       customerCountry: t.Optional(t.String({ pattern: '^[A-Z]{2}$' })),
       checkoutConsent: t.Optional(t.Object({

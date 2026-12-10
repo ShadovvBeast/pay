@@ -25,6 +25,8 @@ const SYM: Record<string, string> = {
   MGA: 'Ar', SCR: '₨', LKR: 'Rs', LSL: 'L',
 };
 
+const ZERO_DECIMAL = new Set(['UGX', 'RWF', 'XAF', 'XOF', 'GNF']);
+
 export const MobileMoneyStatus: React.FC<MobileMoneyStatusProps> = ({
   provider,
   customerPhone,
@@ -52,7 +54,7 @@ export const MobileMoneyStatus: React.FC<MobileMoneyStatusProps> = ({
 
       {/* Amount */}
       <div className="text-3xl font-display text-primary mb-2">
-        {sym}{amount.toFixed(2)}
+        {sym} {amount.toLocaleString('en-US', { maximumFractionDigits: ZERO_DECIMAL.has(currency) ? 0 : 2 })}
       </div>
 
       {/* Phone */}

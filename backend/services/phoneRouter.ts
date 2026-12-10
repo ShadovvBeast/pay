@@ -12,9 +12,12 @@ import type { PhonePrefixEntry, PaymentProvider, PaymentMethod, ProviderRouteRes
 // Format: countryCode (without +), country ISO, prefixes after country code,
 //         provider, default currency, active
 
+// LAUNCH MARKET: Uganda only (MTN MoMo + Airtel Money, UGX). Other rows are
+// kept for later expansion; they are not charged unless the provider's
+// *_COUNTRIES env var lists the country.
 const PHONE_PREFIX_DB: PhonePrefixEntry[] = [
   // ── MTN MoMo ────────────────────────────────────────────────────────────
-  // Uganda (+256)
+  // Uganda (+256) — 077, 078, 076
   { countryCode: '256', country: 'UG', prefixes: ['77', '78', '76'], provider: 'mtn_momo', currency: 'UGX', active: true },
   // Ghana (+233)
   { countryCode: '233', country: 'GH', prefixes: ['24', '25', '53', '54', '55', '59'], provider: 'mtn_momo', currency: 'GHS', active: true },
@@ -36,17 +39,15 @@ const PHONE_PREFIX_DB: PhonePrefixEntry[] = [
   { countryCode: '27', country: 'ZA', prefixes: ['60', '61', '71', '81', '83'], provider: 'mtn_momo', currency: 'ZAR', active: true },
   // Nigeria (+234) — MTN
   { countryCode: '234', country: 'NG', prefixes: ['703', '706', '803', '806', '810', '813', '814', '816', '903', '906', '913', '916'], provider: 'mtn_momo', currency: 'NGN', active: true },
-  // Liberia (+231)
-  { countryCode: '231', country: 'LR', prefixes: ['88', '77'], provider: 'mtn_momo', currency: 'LRD', active: true },
-  // South Sudan (+211)
-  { countryCode: '211', country: 'SS', prefixes: ['92', '91'], provider: 'mtn_momo', currency: 'SSP', active: true },
+  // Liberia (+231) — Lonestar Cell MTN (77 is Orange)
+  { countryCode: '231', country: 'LR', prefixes: ['88', '55'], provider: 'mtn_momo', currency: 'LRD', active: true },
+  // South Sudan (+211) — MTN (91 is Zain)
+  { countryCode: '211', country: 'SS', prefixes: ['92'], provider: 'mtn_momo', currency: 'SSP', active: true },
   // Eswatini (+268)
   { countryCode: '268', country: 'SZ', prefixes: ['76', '78'], provider: 'mtn_momo', currency: 'SZL', active: true },
-  // Afghanistan (+93) — MTN
-  { countryCode: '93', country: 'AF', prefixes: ['66', '68'], provider: 'mtn_momo', currency: 'AFN', active: true },
 
   // ── Airtel Money ────────────────────────────────────────────────────────
-  // Uganda (+256)
+  // Uganda (+256) — 070, 075, 074
   { countryCode: '256', country: 'UG', prefixes: ['70', '75', '74'], provider: 'airtel_money', currency: 'UGX', active: true },
   // Kenya (+254)
   { countryCode: '254', country: 'KE', prefixes: ['73', '78', '100', '101', '102', '103', '104', '105'], provider: 'airtel_money', currency: 'KES', active: true },
@@ -70,10 +71,6 @@ const PHONE_PREFIX_DB: PhonePrefixEntry[] = [
   { countryCode: '234', country: 'NG', prefixes: ['701', '708', '802', '808', '812', '901', '902', '904', '907', '912'], provider: 'airtel_money', currency: 'NGN', active: true },
   // Seychelles (+248)
   { countryCode: '248', country: 'SC', prefixes: ['25', '26'], provider: 'airtel_money', currency: 'SCR', active: true },
-  // India (+91) — Airtel
-  { countryCode: '91', country: 'IN', prefixes: ['98', '99', '80', '70'], provider: 'airtel_money', currency: 'INR', active: true },
-  // Sri Lanka (+94) — Airtel
-  { countryCode: '94', country: 'LK', prefixes: ['75'], provider: 'airtel_money', currency: 'LKR', active: true },
 
   // ── M-Pesa (Safaricom / Vodacom) ───────────────────────────────────────
   // Kenya (+254) — Safaricom
@@ -82,17 +79,46 @@ const PHONE_PREFIX_DB: PhonePrefixEntry[] = [
   { countryCode: '255', country: 'TZ', prefixes: ['74', '75', '76'], provider: 'mpesa', currency: 'TZS', active: true },
   // DRC (+243) — Vodacom
   { countryCode: '243', country: 'CD', prefixes: ['81', '82', '83', '84', '85'], provider: 'mpesa', currency: 'CDF', active: true },
-  // Mozambique (+258) — Vodacom
-  { countryCode: '258', country: 'MZ', prefixes: ['84', '85', '86', '87'], provider: 'mpesa', currency: 'MZN', active: true },
-  // Egypt (+20) — Vodafone
-  { countryCode: '20', country: 'EG', prefixes: ['10', '11', '12'], provider: 'mpesa', currency: 'EGP', active: true },
-  // Ghana (+233) — Vodafone
-  { countryCode: '233', country: 'GH', prefixes: ['20', '50'], provider: 'mpesa', currency: 'GHS', active: true },
-  // Lesotho (+266)
+  // Mozambique (+258) — Vodacom (86/87 are Movitel)
+  { countryCode: '258', country: 'MZ', prefixes: ['84', '85'], provider: 'mpesa', currency: 'MZN', active: true },
+  // Lesotho (+266) — Vodacom
   { countryCode: '266', country: 'LS', prefixes: ['56', '57', '58', '59'], provider: 'mpesa', currency: 'LSL', active: true },
-  // Ethiopia (+251)
-  { countryCode: '251', country: 'ET', prefixes: ['91', '94', '47'], provider: 'mpesa', currency: 'ETB', active: true },
+  // Ethiopia (+251) — Safaricom Ethiopia (91/94 are Ethio Telecom / telebirr)
+  { countryCode: '251', country: 'ET', prefixes: ['70', '71'], provider: 'mpesa', currency: 'ETB', active: true },
+
+  // Removed (not reachable through the three integrated APIs):
+  //   Ghana Vodafone/Telecel Cash and Egypt Vodafone Cash are not M-Pesa;
+  //   India/Sri Lanka Airtel are not Airtel Africa; MTN exited Afghanistan.
+  //
+  // NOTE: Kenya, Ghana, Nigeria, South Africa and others have mobile number
+  // portability, so a prefix is a best guess at the network, not proof.
+  // Whether a country is actually *served* is decided per deployment by
+  // each provider's supportedCountries (see parseCountryList below).
 ];
+
+/**
+ * Digits after the country code for a valid mobile number, where known.
+ * Uganda: +256 7XX XXX XXX → 9 digits.
+ */
+const NATIONAL_NUMBER_LENGTH: Record<string, number> = { UG: 9, KE: 9, TZ: 9, RW: 9 };
+
+/** True when the routed number has the right length for its country (or length is unknown). */
+export function hasValidLength(route: ProviderRouteResult): boolean {
+  const expected = NATIONAL_NUMBER_LENGTH[route.country];
+  if (!expected) return true;
+  const entry = PHONE_PREFIX_DB.find(e => e.country === route.country);
+  const digits = route.normalizedPhone.replace(/\D/g, '');
+  return !!entry && digits.length === entry.countryCode.length + expected;
+}
+
+/**
+ * Parse a comma-separated list of ISO country codes from an env var,
+ * e.g. MTN_MOMO_COUNTRIES="UG,RW". Falls back to `fallback` when unset.
+ */
+export function parseCountryList(value: string | undefined, fallback: string[]): ReadonlySet<string> {
+  const list = (value ?? '').split(',').map(c => c.trim().toUpperCase()).filter(Boolean);
+  return new Set(list.length > 0 ? list : fallback);
+}
 
 // ─── Build Lookup Trie for Fast Matching ─────────────────────────────────────
 

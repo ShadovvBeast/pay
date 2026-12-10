@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { MOBILE_MONEY_ENABLED } from '../utils/features';
 import { apiKeyService } from '../services/apiKeyService';
 import { ApiDocumentation } from './ApiDocumentation';
 import { Key, Plus, Copy, Trash2, ToggleLeft, ToggleRight, X } from 'lucide-react';
@@ -81,11 +82,11 @@ export const ApiKeyManagement: React.FC = () => {
                   <div className="font-medium text-foreground text-sm">Card / AllPay</div>
                   <div className="text-xs text-muted-foreground">Credit cards, Apple Pay, Bit</div>
                 </button>
-                <button type="button" onClick={() => setForm(p => ({ ...p, paymentMethod: 'mobile_money' }))} className={`p-4 rounded-xl border text-left transition-all relative ${form.paymentMethod === 'mobile_money' ? 'border-primary bg-primary/5 ring-1 ring-primary/30' : 'border-border hover:border-primary/40'}`}>
-                  <span className="absolute top-2 right-2 text-[10px] font-semibold bg-orange-500/10 text-orange-400 px-1.5 py-0.5 rounded-full">Coming Soon</span>
+                <button type="button" disabled={!MOBILE_MONEY_ENABLED} onClick={() => setForm(p => ({ ...p, paymentMethod: 'mobile_money' }))} className={`p-4 rounded-xl border text-left transition-all relative ${!MOBILE_MONEY_ENABLED ? 'border-border opacity-60 cursor-not-allowed' : form.paymentMethod === 'mobile_money' ? 'border-primary bg-primary/5 ring-1 ring-primary/30' : 'border-border hover:border-primary/40'}`}>
+                  {!MOBILE_MONEY_ENABLED && <span className="absolute top-2 right-2 text-[10px] font-semibold bg-orange-500/10 text-orange-400 px-1.5 py-0.5 rounded-full">Coming Soon</span>}
                   <div className="text-lg mb-1">📱</div>
                   <div className="font-medium text-foreground text-sm">Mobile Money</div>
-                  <div className="text-xs text-muted-foreground">MTN MoMo, Airtel, M-Pesa</div>
+                  <div className="text-xs text-muted-foreground">MTN MoMo, Airtel (Uganda)</div>
                 </button>
               </div>
             </div>

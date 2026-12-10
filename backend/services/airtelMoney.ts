@@ -18,12 +18,16 @@ import type {
   MobileMoneyStatusResponse,
   MobileMoneyCallbackPayload,
   MobileMoneyStatus,
+  MobileMoneyStatusContext,
   AirtelMoneyConfig,
 } from '../types/mobileMoney.js';
+import { parseCountryList } from './phoneRouter.js';
 
 export class AirtelMoneyClient implements MobileMoneyProvider {
   readonly provider = 'airtel_money' as const;
   readonly displayName = 'Airtel Money';
+  /** Airtel Africa apps are provisioned per operating country. */
+  readonly supportedCountries = parseCountryList(process.env.AIRTEL_MONEY_COUNTRIES, ['UG']);
 
   private config: AirtelMoneyConfig;
   private accessToken: string | null = null;
@@ -181,7 +185,7 @@ export class AirtelMoneyClient implements MobileMoneyProvider {
 
   // ─── Check Payment Status ────────────────────────────────────────────────
 
-  async getPaymentStatus(providerTransactionId: string): Promise<MobileMoneyStatusResponse> {
+  async getPaymentStatus(providerTransactionId: string, context?: MobileMoneyStatusContext): Promise<MobileMoneyStatusResponse> {
     try {
       const token = await this.getAccessToken();
 
@@ -192,6 +196,9 @@ export class AirtelMoneyClient implements MobileMoneyProvider {
           headers: {
             'Authorization': `Bearer ${token}`,
             'Content-Type': 'application/json',
+            // Required by the Airtel enquiry API, same as on the collection request.
+            ...(context?.country ? { 'X-Country': context.country } : {}),
+            ...(context?.currency ? { 'X-Currency': context.currency } : {}),
           },
         }
       );
@@ -231,12 +238,9 @@ export class AirtelMoneyClient implements MobileMoneyProvider {
         },
       };
     } catch (error) {
+      // Unknown outcome: let the caller keep the transaction pending.
       console.error('Airtel Money getPaymentStatus error:', error);
-      return {
-        status: 'failed',
-        providerTransactionId,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      };
+      throw error;
     }
   }
 
@@ -247,11 +251,12 @@ export class AirtelMoneyClient implements MobileMoneyProvider {
       const transaction = payload.transaction || payload.data?.transaction;
       if (!transaction) return null;
 
+      // Airtel callbacks carry the outcome in transaction.status_code (TS/TF/…).
       return {
         provider: 'airtel_money',
         externalId: transaction.id || payload.reference || '',
-        providerTransactionId: transaction.airtel_money_id || transaction.id || '',
-        status: this.mapAirtelStatus(transaction.status || payload.status?.code || ''),
+        providerTransactionId: transaction.id || '',
+        status: this.mapAirtelStatus(transaction.status_code || transaction.status || ''),
         amount: transaction.amount ? parseFloat(transaction.amount) : undefined,
         currency: transaction.currency,
         financialTransactionId: transaction.airtel_money_id,
@@ -290,7 +295,8 @@ export class AirtelMoneyClient implements MobileMoneyProvider {
       'IN_PROGRESS': 'processing',
     };
 
-    return statusMap[status?.toUpperCase()] || 'failed';
+    // Anything unrecognised is treated as still in flight, never as failed.
+    return statusMap[status?.toUpperCase()] || 'pending';
   }
 
   /**

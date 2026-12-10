@@ -2,7 +2,7 @@ import { Elysia, t } from 'elysia';
 import { paymentService } from '../services/payment.js';
 import { authService } from '../services/auth.js';
 import { userRepository } from '../services/repository.js';
-import { providerRegistry } from '../services/providerRegistry.js';
+import { providerRegistry, MobileMoneyError } from '../services/providerRegistry.js';
 import type { ErrorResponse } from '../types/index.js';
 import type { PaymentProvider } from '../types/mobileMoney.js';
 
@@ -111,19 +111,6 @@ export const paymentController = new Elysia({ prefix: '/payments' })
         return errorResponse;
       }
 
-      if (paymentData.amount > 999999.99) {
-        set.status = 400;
-        const errorResponse: ErrorResponse = {
-          error: {
-            code: 'AMOUNT_TOO_LARGE',
-            message: 'Amount exceeds maximum allowed value (999,999.99)'
-          },
-          timestamp: new Date().toISOString(),
-          requestId: crypto.randomUUID()
-        };
-        return errorResponse;
-      }
-
       // Get user details for merchant configuration
       console.log('Looking up user with ID:', validation.payload.userId);
       const currentUser = await userRepository.findById(validation.payload.userId);
@@ -171,6 +158,10 @@ export const paymentController = new Elysia({ prefix: '/payments' })
       console.error('Error stack:', error instanceof Error ? error.stack : 'No stack trace');
       
       // Handle specific error types
+      if (error instanceof MobileMoneyError) {
+        set.status = error.httpStatus;
+        return { error: { code: error.code, message: error.message }, timestamp: new Date().toISOString(), requestId: crypto.randomUUID() } satisfies ErrorResponse;
+      }
       if (error instanceof Error) {
         if (error.message.includes('Amount must be') || error.message.includes('Amount exceeds')) {
           set.status = 400;
@@ -212,7 +203,9 @@ export const paymentController = new Elysia({ prefix: '/payments' })
     }
   }, {
     body: t.Object({
-      amount: t.Number({ minimum: 0.01, maximum: 999999.99 }),
+      // Upper bound is a sanity cap; the real per-rail limits (card 999,999.99,
+      // mobile money MOBILE_MONEY_MAX_AMOUNT) are enforced in paymentService.
+      amount: t.Number({ minimum: 0.01, maximum: 100000000 }),
       description: t.Optional(t.String({ maxLength: 255 })),
       customerEmail: t.Optional(t.String({ format: 'email' })),
       paymentMethod: t.Optional(t.String()),

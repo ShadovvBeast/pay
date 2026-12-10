@@ -1,6 +1,6 @@
 import * as QRCode from 'qrcode';
 import { allPayClient } from './allpay';
-import { providerRegistry } from './providerRegistry.js';
+import { providerRegistry, isMobileMoneyProvider, MobileMoneyError } from './providerRegistry.js';
 import { transactionRepository } from './repository.js';
 import { walletService } from './wallet.js';
 import { db } from './database.js';
@@ -13,7 +13,16 @@ import type {
   PaymentMethod,
   PaymentProvider,
 } from '../types/index.js';
-import type { MobileMoneyCallbackPayload } from '../types/mobileMoney.js';
+import type { MobileMoneyCallbackPayload, MobileMoneyStatus } from '../types/mobileMoney.js';
+
+/** Card (AllPay) ceiling, in the payment currency. */
+const CARD_MAX_AMOUNT = 999999.99;
+/**
+ * Mobile money ceiling per payment, in the network currency (UGX at launch).
+ * Confirm against the MTN / Airtel Uganda merchant agreements.
+ */
+const MOBILE_MONEY_MAX_AMOUNT = Number(process.env.MOBILE_MONEY_MAX_AMOUNT) || 5_000_000;
+const ZERO_DECIMAL_CURRENCIES = new Set(['UGX', 'RWF', 'XAF', 'XOF', 'GNF']);
 
 export interface CreatePaymentRequest {
   amount: number;
@@ -82,15 +91,18 @@ export class PaymentService {
         throw new Error('Amount must be a positive number');
       }
 
-      if (request.amount > 999999.99) {
-        throw new Error('Amount exceeds maximum allowed value');
-      }
-
       // Determine payment method: auto-detect from phone number, or use explicit choice
       const shouldUseMobileMoney = this.shouldRouteMobileMoney(request);
 
-      if (shouldUseMobileMoney && request.customerPhone) {
+      if (shouldUseMobileMoney) {
+        if (!request.customerPhone) {
+          throw new Error('Invalid request: customerPhone is required for mobile money payments');
+        }
         return this._createMobileMoneyPayment(user, request, apiKeyId);
+      }
+
+      if (request.amount > CARD_MAX_AMOUNT) {
+        throw new Error('Amount exceeds maximum allowed value');
       }
 
       // Default: AllPay card payment
@@ -117,9 +129,11 @@ export class PaymentService {
     // Explicit mobile money request
     if (request.paymentMethod === 'mobile_money') return true;
 
-    // Auto mode (default): check if phone number matches a mobile money provider
+    // Auto mode: only divert to mobile money when this deployment can actually
+    // collect from that number. Otherwise a phone number passed for a card
+    // receipt would turn a working card payment into a failed mobile money one.
     if (request.customerPhone) {
-      return providerRegistry.isMobileMoneyNumber(request.customerPhone);
+      return providerRegistry.resolve(request.customerPhone).ok;
     }
 
     return false;
@@ -127,57 +141,58 @@ export class PaymentService {
 
   /**
    * Create a mobile money payment (MTN MoMo, Airtel Money, M-Pesa).
+   *
+   * Order matters: the transaction is recorded *before* the customer is
+   * prompted, so a prompt the customer approves can always be matched to a
+   * record, even if the provider call or the request times out afterwards.
    */
   private async _createMobileMoneyPayment(
     user: User,
     request: CreatePaymentRequest,
     apiKeyId?: string
   ): Promise<PaymentCreationResult> {
-    const externalId = `SB0-${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
+    const resolution = providerRegistry.resolve(request.customerPhone!);
+    if (!resolution.ok) {
+      throw new MobileMoneyError(resolution.code, resolution.message);
+    }
+    const { route } = resolution;
+
+    // Mobile money wallets hold one currency; there is no conversion here.
+    if (request.currency && request.currency !== route.currency) {
+      throw new MobileMoneyError(
+        'CURRENCY_NOT_SUPPORTED',
+        `Mobile money in ${route.country} is collected in ${route.currency}, not ${request.currency}`
+      );
+    }
+    const currency = route.currency;
+
+    // UGX has no minor unit and MoMo/Airtel reject decimals.
+    if (ZERO_DECIMAL_CURRENCIES.has(currency) && !Number.isInteger(request.amount)) {
+      throw new MobileMoneyError('INVALID_AMOUNT', `${currency} amounts must be whole numbers`);
+    }
+    if (request.amount > MOBILE_MONEY_MAX_AMOUNT) {
+      throw new MobileMoneyError(
+        'INVALID_AMOUNT',
+        `Mobile money payments are limited to ${MOBILE_MONEY_MAX_AMOUNT.toLocaleString('en-US')} ${currency}`
+      );
+    }
+
+    const externalId = `SB0-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
     const callbackUrl = `${process.env.BACKEND_URL || 'http://localhost:2894'}/payments/webhook/mobile-money`;
 
-    // Route to the correct provider based on phone number
-    const route = providerRegistry.routePayment(request.customerPhone!);
-    if (!route) {
-      throw new Error(`No mobile money provider found for phone number: ${request.customerPhone}`);
-    }
-
-    // Use the provider's currency if not explicitly set
-    const currency = request.currency || route.currency || user.merchantConfig.currency || 'UGX';
-
-    console.log(`Routing mobile money payment to ${route.provider} (${route.country}) for ${request.customerPhone}`);
-
-    // Send payment request to the mobile money provider
-    const momoResponse = await providerRegistry.requestPayment({
-      amount: request.amount,
-      currency,
-      customerPhone: route.normalizedPhone,
-      description: request.description || `Payment from ${user.shopName}`,
-      externalId,
-      callbackUrl,
-      payerMessage: request.description || `Payment to ${user.shopName}`,
-      payeeNote: `SB0Pay transaction for ${user.shopName}`,
-    });
-
-    if (!momoResponse.success) {
-      throw new Error(momoResponse.error || `Mobile money payment request failed via ${route.provider}`);
-    }
-
-    // Create transaction record
+    // 1. Record the pending transaction.
     const transaction = await transactionRepository.create({
       userId: user.id,
       amount: request.amount,
       currency,
-      paymentUrl: '', // Mobile money doesn't have a payment URL — it's push-based
-      allpayTransactionId: externalId,
-      paymentMethod: momoResponse.paymentMethod,
-      paymentProvider: momoResponse.provider,
-      providerReference: momoResponse.providerTransactionId,
-      providerMetadata: momoResponse.metadata,
+      paymentUrl: '', // push-based: the prompt goes to the customer's phone
+      allpayTransactionId: externalId, // our reference, echoed back by MTN/Airtel callbacks
+      paymentMethod: route.paymentMethod,
+      paymentProvider: route.provider,
       description: request.description,
       customerEmail: request.customerEmail,
       customerName: request.customerName,
-      customerPhone: request.customerPhone,
+      customerPhone: route.normalizedPhone,
       successUrl: request.successUrl,
       cancelUrl: request.cancelUrl,
       webhookUrl: request.webhookUrl,
@@ -189,21 +204,41 @@ export class PaymentService {
       apiKeyId,
     });
 
-    // Generate a QR code with transaction info (for display purposes)
-    const qrData = JSON.stringify({
-      transactionId: transaction.id,
-      provider: route.provider,
-      phone: request.customerPhone,
+    console.log(`Mobile money ${transaction.id}: routing to ${route.provider} (${route.country})`);
+
+    // 2. Prompt the customer.
+    const momoResponse = await providerRegistry.requestPayment(resolution, {
       amount: request.amount,
       currency,
-      status: 'pending',
+      customerPhone: route.normalizedPhone,
+      description: request.description || `Payment from ${user.shopName}`,
+      externalId,
+      callbackUrl,
+      payerMessage: request.description || `Payment to ${user.shopName}`,
+      payeeNote: `SB0Pay transaction for ${user.shopName}`,
     });
-    const qrCodeDataUrl = await this.generateQRCode(qrData);
+
+    if (!momoResponse.success) {
+      await transactionRepository.transitionFromPending(transaction.id, 'failed');
+      throw new MobileMoneyError(
+        'PROVIDER_REJECTED',
+        momoResponse.error || `Mobile money payment request failed via ${route.provider}`
+      );
+    }
+
+    // 3. Remember the provider's reference for status checks and callbacks.
+    await transactionRepository.setProviderReference(
+      transaction.id,
+      momoResponse.providerTransactionId,
+      momoResponse.metadata
+    );
+    transaction.providerReference = momoResponse.providerTransactionId;
+    transaction.providerMetadata = momoResponse.metadata;
 
     return {
       transaction,
-      paymentUrl: '', // No URL for mobile money — push notification sent to phone
-      qrCodeDataUrl,
+      paymentUrl: '',
+      qrCodeDataUrl: await this.generateQRCode(JSON.stringify({ transactionId: transaction.id })),
     };
   }
 
@@ -425,24 +460,13 @@ export class PaymentService {
               console.warn('Failed to check AllPay status, returning local status:', allPayError);
             }
           }
-        } else if (['mtn_momo', 'airtel_money', 'mpesa'].includes(provider)) {
-          // Mobile money status check
+        } else if (isMobileMoneyProvider(provider)) {
           if (transaction.providerReference) {
             try {
-              console.log(`Checking ${provider} status for ref: ${transaction.providerReference}`);
-              const momoStatus = await providerRegistry.getPaymentStatus(
-                provider as PaymentProvider,
-                transaction.providerReference
-              );
-              console.log(`${provider} status response:`, momoStatus);
-
-              const newStatus = this.mapMobileMoneyStatusToTransactionStatus(momoStatus.status);
-              if (newStatus !== transaction.status) {
-                console.log(`Updating transaction ${transactionId} status from ${transaction.status} to ${newStatus}`);
-                const updatedTransaction = await transactionRepository.updateStatus(transactionId, newStatus);
-                if (updatedTransaction) return updatedTransaction;
-              }
+              const settled = await this.verifyAndSettleMobileMoney(transaction);
+              if (settled) return settled;
             } catch (momoError) {
+              // Outcome unknown (network error, still processing): keep it pending.
               console.warn(`Failed to check ${provider} status, returning local status:`, momoError);
             }
           }
@@ -665,79 +689,111 @@ export class PaymentService {
       'insufficient_funds': 'failed',
     };
 
-    return statusMap[momoStatus] || 'failed';
+    // Unknown means "not decided yet", never "failed".
+    return statusMap[momoStatus] || 'pending';
+  }
+
+  /**
+   * Ask the provider for the authoritative status of a mobile money payment
+   * and settle the transaction if it is final. Used by both status polling and
+   * provider callbacks, so there is exactly one settlement path.
+   *
+   * Throws when the provider cannot give an answer; the transaction is then
+   * left untouched. Returns the updated transaction only if this call is the
+   * one that moved it out of 'pending'.
+   */
+  private async verifyAndSettleMobileMoney(transaction: Transaction): Promise<Transaction | null> {
+    const provider = transaction.paymentProvider;
+    if (!isMobileMoneyProvider(provider) || !transaction.providerReference) return null;
+
+    const verified = await providerRegistry.getPaymentStatus(provider, transaction.providerReference, {
+      country: transaction.metadata?.routedCountry,
+      currency: transaction.currency,
+    });
+
+    const newStatus = this.mapMobileMoneyStatusToTransactionStatus(verified.status as MobileMoneyStatus);
+    if (newStatus === 'pending') return null;
+
+    // Never credit more or less than what the provider actually collected.
+    if (newStatus === 'completed' && verified.amount !== undefined
+        && Math.abs(verified.amount - transaction.amount) > 0.01) {
+      throw new Error(
+        `Amount mismatch on ${transaction.id}: provider reports ${verified.amount}, expected ${transaction.amount}. Left pending for review.`
+      );
+    }
+
+    const updated = await transactionRepository.transitionFromPending(transaction.id, newStatus);
+    if (!updated) return null; // already settled by a concurrent poll/callback
+
+    console.log(`Transaction ${transaction.id} ${newStatus} via ${provider}`);
+
+    if (newStatus === 'completed') {
+      try {
+        await walletService.credit(
+          updated.userId,
+          updated.amount,
+          'payment',
+          updated.id,
+          `${provider} payment received – ${updated.id}`,
+          updated.currency
+        );
+      } catch (walletError) {
+        console.error(`Failed to credit wallet for ${updated.id}:`, walletError);
+      }
+    }
+
+    if (updated.webhookUrl) {
+      try {
+        await fetch(updated.webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            transactionId: updated.id,
+            status: newStatus,
+            provider,
+            amount: updated.amount,
+            currency: updated.currency,
+            timestamp: new Date().toISOString(),
+          }),
+        });
+      } catch (webhookError) {
+        console.warn('Failed to forward webhook to merchant:', webhookError);
+      }
+    }
+
+    return updated;
   }
 
   /**
    * Process a mobile money webhook/callback.
-   * Called by the mobile money webhook endpoints.
+   *
+   * Callback endpoints are unauthenticated, so the body is only used to find
+   * the transaction. The outcome always comes from asking the provider.
    */
   async processMobileMoneyCallback(
     callback: MobileMoneyCallbackPayload
   ): Promise<WebhookProcessingResult> {
     try {
-      console.log(`Processing ${callback.provider} callback:`, callback);
+      console.log(`Processing ${callback.provider} callback for ${callback.externalId || callback.providerTransactionId}`);
 
-      // Find transaction by provider reference or external ID
-      let transaction = await transactionRepository.findByAllPayId(callback.externalId);
-
+      let transaction = callback.externalId
+        ? await transactionRepository.findByAllPayId(callback.externalId)
+        : null;
       if (!transaction && callback.providerTransactionId) {
-        // Try finding by provider reference stored in provider_reference column
-        // This requires a query by provider_reference — for now use allpay_transaction_id
-        // since we store externalId there for mobile money transactions
+        transaction = await transactionRepository.findByProviderReference(callback.provider, callback.providerTransactionId);
       }
 
-      if (!transaction) {
-        console.error(`Transaction not found for ${callback.provider} callback:`, callback.externalId);
-        return {
-          success: false,
-          error: 'Transaction not found',
-        };
+      if (!transaction || transaction.paymentProvider !== callback.provider) {
+        console.error(`Transaction not found for ${callback.provider} callback`);
+        return { success: false, error: 'Transaction not found' };
       }
 
-      const newStatus = this.mapMobileMoneyStatusToTransactionStatus(callback.status);
-
-      if (newStatus !== transaction.status) {
-        await transactionRepository.updateStatus(transaction.id, newStatus);
-        console.log(`Transaction ${transaction.id} status updated to ${newStatus} via ${callback.provider} callback`);
-
-        // Credit wallet when payment is completed
-        if (newStatus === 'completed' && transaction.status !== 'completed') {
-          try {
-            await walletService.credit(
-              transaction.userId,
-              transaction.amount,
-              'payment',
-              transaction.id,
-              `${callback.provider} payment received – ${transaction.id}`,
-              transaction.currency
-            );
-            console.log(`Wallet credited ${transaction.amount} ${transaction.currency} for user ${transaction.userId} via ${callback.provider}`);
-          } catch (walletError) {
-            console.error('Failed to credit wallet:', walletError);
-          }
-        }
+      // Already settled: acknowledge so the provider stops retrying.
+      if (transaction.status !== 'pending') {
+        return { success: true, transactionId: transaction.id };
       }
 
-      // If the merchant has a webhook URL configured, forward the notification
-      if (transaction.webhookUrl) {
-        try {
-          await fetch(transaction.webhookUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              transactionId: transaction.id,
-              status: newStatus,
-              provider: callback.provider,
-              amount: transaction.amount,
-              currency: transaction.currency,
-              timestamp: new Date().toISOString(),
-            }),
-          });
-        } catch (webhookError) {
-          console.warn('Failed to forward webhook to merchant:', webhookError);
-        }
-      }
+      await this.verifyAndSettleMobileMoney(transaction);
 
       return {
         success: true,

@@ -176,9 +176,10 @@ export class TransactionRepository {
         description, line_items, customer_email, customer_name, customer_phone,
         customer_id_number, max_installments, fixed_installments, expires_at,
         preauthorize, custom_field_1, custom_field_2,
-        success_url, cancel_url, webhook_url, metadata, api_key_id
+        success_url, cancel_url, webhook_url, metadata, api_key_id,
+        payment_method, payment_provider, provider_reference, provider_metadata
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
       RETURNING *
     `;
 
@@ -204,7 +205,11 @@ export class TransactionRepository {
       transactionData.cancelUrl || null,
       transactionData.webhookUrl || null,
       transactionData.metadata ? JSON.stringify(transactionData.metadata) : null,
-      transactionData.apiKeyId || null
+      transactionData.apiKeyId || null,
+      transactionData.paymentMethod || 'card',
+      transactionData.paymentProvider || 'allpay',
+      transactionData.providerReference || null,
+      transactionData.providerMetadata ? JSON.stringify(transactionData.providerMetadata) : null
     ];
 
     const result = await db.queryOne<any>(query, values);
@@ -227,6 +232,12 @@ export class TransactionRepository {
       paymentUrl: row.payment_url,
       allpayTransactionId: row.allpay_transaction_id,
       status: row.status,
+      paymentMethod: row.payment_method ?? 'card',
+      paymentProvider: row.payment_provider ?? 'allpay',
+      providerReference: row.provider_reference ?? undefined,
+      providerMetadata: row.provider_metadata
+        ? (typeof row.provider_metadata === 'string' ? JSON.parse(row.provider_metadata) : row.provider_metadata)
+        : undefined,
       description: row.description,
       lineItems: row.line_items ? (typeof row.line_items === 'string' ? JSON.parse(row.line_items) : row.line_items) : undefined,
       customerEmail: row.customer_email,
@@ -302,6 +313,48 @@ export class TransactionRepository {
     }
 
     return this.mapTransactionFromDb(result);
+  }
+
+  /**
+   * Find a transaction by the reference its payment provider assigned
+   * (M-Pesa CheckoutRequestID, MTN X-Reference-Id, Airtel transaction id).
+   */
+  public async findByProviderReference(provider: string, providerReference: string): Promise<Transaction | null> {
+    const result = await db.queryOne<any>(
+      `SELECT * FROM transactions WHERE payment_provider = $1 AND provider_reference = $2 LIMIT 1`,
+      [provider, providerReference]
+    );
+    return result ? this.mapTransactionFromDb(result) : null;
+  }
+
+  /**
+   * Record the provider's reference once it has accepted the payment request.
+   */
+  public async setProviderReference(id: string, providerReference: string, providerMetadata?: Record<string, any>): Promise<void> {
+    await db.query(
+      `UPDATE transactions
+          SET provider_reference = $2,
+              provider_metadata = COALESCE($3::jsonb, provider_metadata),
+              updated_at = NOW()
+        WHERE id = $1`,
+      [id, providerReference, providerMetadata ? JSON.stringify(providerMetadata) : null]
+    );
+  }
+
+  /**
+   * Atomically move a transaction out of 'pending'. Returns the updated row
+   * only to the one caller that made the change, so side effects (wallet
+   * credit, merchant webhook) run exactly once when a poll and a provider
+   * callback race each other.
+   */
+  public async transitionFromPending(id: string, status: Transaction['status']): Promise<Transaction | null> {
+    const result = await db.queryOne<any>(
+      `UPDATE transactions SET status = $2, updated_at = NOW()
+        WHERE id = $1 AND status = 'pending'
+        RETURNING *`,
+      [id, status]
+    );
+    return result ? this.mapTransactionFromDb(result) : null;
   }
 
   /**

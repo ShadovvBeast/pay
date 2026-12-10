@@ -4,6 +4,7 @@ import { QRCodeDisplay } from './QRCodeDisplay';
 import { MobileMoneyStatus } from './MobileMoneyStatus';
 import { usePayment } from '../hooks/usePayment';
 import { useAuth } from '../hooks/useAuth';
+import { MOBILE_MONEY_ENABLED, MOBILE_MONEY_CURRENCY, MOBILE_MONEY_MAX_AMOUNT, parseUgandaMobile } from '../utils/features';
 
 export interface PaymentFlowProps {
   onPaymentComplete?: (transactionId: string) => void;
@@ -23,6 +24,9 @@ export const PaymentFlow: React.FC<PaymentFlowProps> = ({ onPaymentComplete, onP
   const [phoneError, setPhoneError] = useState('');
   const currency = user?.merchantConfig?.currency || 'ILS';
   const SYM: Record<string, string> = { ILS: '₪', USD: '$', EUR: '€', UGX: 'USh', KES: 'KSh', GHS: 'GH₵', TZS: 'TSh', NGN: '₦', ZAR: 'R', RWF: 'RF' };
+  // Mobile money (Uganda launch) is collected in UGX, so only UGX merchants get it.
+  const mobileMoneyAvailable = MOBILE_MONEY_ENABLED && currency === MOBILE_MONEY_CURRENCY;
+  const detectedNetwork = parseUgandaMobile(customerPhone)?.network;
 
   useEffect(() => {
     if (state.paymentStatus) {
@@ -56,8 +60,13 @@ export const PaymentFlow: React.FC<PaymentFlowProps> = ({ onPaymentComplete, onP
   };
 
   const handleMobileMoneySubmit = async () => {
-    if (!customerPhone || customerPhone.replace(/\D/g, '').length < 7) {
-      setPhoneError('Please enter a valid phone number with country code');
+    const phone = parseUgandaMobile(customerPhone);
+    if (!phone) {
+      setPhoneError('Enter an MTN or Airtel Uganda number, e.g. 0772 123 456');
+      return;
+    }
+    if (!Number.isInteger(parseFloat(amount))) {
+      setPhoneError('UGX amounts must be whole numbers');
       return;
     }
     setPhoneError('');
@@ -67,7 +76,7 @@ export const PaymentFlow: React.FC<PaymentFlowProps> = ({ onPaymentComplete, onP
         amount: parseFloat(amount),
         description: `Payment from ${user?.shopName || 'SB0 Pay'}`,
         paymentMethod: 'mobile_money',
-        customerPhone,
+        customerPhone: phone.e164,
       });
       setStep('mobile_waiting');
     } catch {}
@@ -114,7 +123,7 @@ export const PaymentFlow: React.FC<PaymentFlowProps> = ({ onPaymentComplete, onP
           isPolling={state.isPolling}
           onNewPayment={reset}
         />
-        {state.paymentStatus && renderStatusResult(state.paymentStatus.transaction.status, reset)}
+        {/* MobileMoneyStatus renders the completed/failed/cancelled result itself */}
       </div>
     );
   }
@@ -161,22 +170,36 @@ export const PaymentFlow: React.FC<PaymentFlowProps> = ({ onPaymentComplete, onP
               </div>
             </button>
 
-            {/* Mobile Money */}
+            {/* Mobile Money — "Coming Soon" until VITE_MOBILE_MONEY_ENABLED=true */}
             <button
-              disabled
-              className="w-full flex items-center gap-4 p-4 rounded-xl border border-border opacity-60 cursor-not-allowed text-left relative"
+              onClick={() => handleMethodSelect('mobile_money')}
+              disabled={!mobileMoneyAvailable || state.isLoading}
+              aria-pressed={paymentMethodChoice === 'mobile_money'}
+              className={`w-full flex items-center gap-4 p-4 rounded-xl border text-left relative transition-all ${
+                !mobileMoneyAvailable
+                  ? 'border-border opacity-60 cursor-not-allowed'
+                  : paymentMethodChoice === 'mobile_money'
+                    ? 'border-primary bg-primary/5'
+                    : 'border-border hover:border-primary/50 hover:bg-primary/5'
+              }`}
             >
               <div className="text-3xl">📱</div>
               <div>
                 <div className="font-semibold text-foreground">Mobile Money</div>
-                <div className="text-sm text-muted-foreground">MTN MoMo, Airtel Money, M-Pesa</div>
+                <div className="text-sm text-muted-foreground">
+                  {MOBILE_MONEY_ENABLED && !mobileMoneyAvailable
+                    ? 'Available for UGX accounts'
+                    : 'MTN MoMo, Airtel Money (Uganda)'}
+                </div>
               </div>
-              <span className="absolute top-2 right-2 text-xs font-semibold bg-primary/10 text-primary px-2 py-0.5 rounded-full">Coming Soon</span>
+              {!MOBILE_MONEY_ENABLED && (
+                <span className="absolute top-2 right-2 text-xs font-semibold bg-primary/10 text-primary px-2 py-0.5 rounded-full">Coming Soon</span>
+              )}
             </button>
           </div>
 
-          {/* Phone number input for mobile money - hidden while feature is in development */}
-          {false && paymentMethodChoice === 'mobile_money' && (
+          {/* Customer phone number — only once mobile money is chosen */}
+          {mobileMoneyAvailable && paymentMethodChoice === 'mobile_money' && (
             <div className="mt-4 space-y-3">
               <div>
                 <label className="block text-sm font-medium text-foreground mb-1">
@@ -186,7 +209,7 @@ export const PaymentFlow: React.FC<PaymentFlowProps> = ({ onPaymentComplete, onP
                   type="tel"
                   value={customerPhone}
                   onChange={(e) => { setCustomerPhone(e.target.value); setPhoneError(''); }}
-                  placeholder="+256 771 234 567"
+                  placeholder="0772 123 456"
                   className="w-full px-4 py-3 rounded-xl border border-border bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/50 text-lg"
                   autoFocus
                 />
@@ -194,7 +217,9 @@ export const PaymentFlow: React.FC<PaymentFlowProps> = ({ onPaymentComplete, onP
                   <p className="text-destructive text-sm mt-1">{phoneError}</p>
                 )}
                 <p className="text-muted-foreground text-xs mt-1">
-                  Include country code. Auto-detects provider (MTN, Airtel, M-Pesa).
+                  {detectedNetwork
+                    ? `${detectedNetwork} — the customer will get a prompt to approve with their PIN.`
+                    : 'MTN or Airtel Uganda number. The network is detected automatically.'}
                 </p>
               </div>
               <button
@@ -219,7 +244,7 @@ export const PaymentFlow: React.FC<PaymentFlowProps> = ({ onPaymentComplete, onP
   }
 
   // ── Amount input (default step) ────────────────────────────────────────
-  return <AmountInput value={amount} onChange={v => { setAmount(v); if (state.error) clearError(); }} onSubmit={handleAmountSubmit} currency={currency} isLoading={state.isLoading} error={state.error || undefined} autoFocus />;
+  return <AmountInput value={amount} onChange={v => { setAmount(v); if (state.error) clearError(); }} onSubmit={handleAmountSubmit} currency={currency} isLoading={state.isLoading} error={state.error || undefined} max={mobileMoneyAvailable ? MOBILE_MONEY_MAX_AMOUNT : undefined} autoFocus />;
 };
 
 // ── Shared status result renderer ──────────────────────────────────────────
