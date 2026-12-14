@@ -3,61 +3,36 @@ import { currencyConverter } from './currencyConverter.js';
 import type { Wallet, WalletTransaction, WalletTransactionType, WalletBalance, SupportedAsset, AssetPrice } from '../types/index.js';
 
 /**
- * Generate a 20-character alphanumeric wallet ID.
- * Uses characters that avoid ambiguity (no 0/O, 1/I/L).
+ * Create the user's wallet if it does not exist yet. Idempotent and safe under
+ * concurrency (ON CONFLICT on the unique user_id). The wallet takes the
+ * merchant's currency, and wallet_id comes from the database default
+ * generate_wallet_id() (migration 013).
+ *
+ * New users already get a wallet from the users insert trigger (013); this is
+ * the belt-and-braces path used everywhere a wallet is needed.
  */
-function generateWalletId(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let id = '';
-  for (let i = 0; i < 20; i++) {
-    id += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return id;
-}
+const ENSURE_WALLET_SQL = `
+  INSERT INTO wallets (user_id, currency)
+  SELECT id, COALESCE(NULLIF(merchant_config->>'currency', ''), 'ILS')
+  FROM users WHERE id = $1
+  ON CONFLICT (user_id) DO NOTHING`;
 
 class WalletService {
   /**
-   * Get or create a wallet for a user.
-   * Each user has exactly one wallet, created lazily on first access.
+   * Get the user's wallet, creating it if needed. Every user has exactly one.
    */
-  async getOrCreateWallet(userId: string, currency: string = 'ILS'): Promise<Wallet> {
-    // Try to find existing wallet
-    const existing = await db.queryOne<Wallet>(
+  async getOrCreateWallet(userId: string): Promise<Wallet> {
+    await db.query(ENSURE_WALLET_SQL, [userId]);
+
+    const wallet = await db.queryOne<Wallet>(
       `SELECT id, wallet_id AS "walletId", user_id AS "userId", balance, currency, created_at AS "createdAt", updated_at AS "updatedAt"
        FROM wallets WHERE user_id = $1`,
       [userId]
     );
+    if (!wallet) throw new Error('User not found');
 
-    if (existing) {
-      existing.balance = parseFloat(existing.balance as any);
-      return existing;
-    }
-
-    // Create new wallet with a unique wallet_id
-    let walletId = generateWalletId();
-    let attempts = 0;
-    while (attempts < 10) {
-      try {
-        const created = await db.queryOne<Wallet>(
-          `INSERT INTO wallets (user_id, currency, wallet_id) VALUES ($1, $2, $3)
-           RETURNING id, wallet_id AS "walletId", user_id AS "userId", balance, currency, created_at AS "createdAt", updated_at AS "updatedAt"`,
-          [userId, currency, walletId]
-        );
-
-        if (!created) throw new Error('Failed to create wallet');
-        created.balance = parseFloat(created.balance as any);
-        return created;
-      } catch (error: any) {
-        // If wallet_id collision, retry with a new one
-        if (error.message?.includes('unique') || error.code === '23505') {
-          walletId = generateWalletId();
-          attempts++;
-        } else {
-          throw error;
-        }
-      }
-    }
-    throw new Error('Failed to generate unique wallet ID');
+    wallet.balance = parseFloat(wallet.balance as any);
+    return wallet;
   }
 
   /**
@@ -101,7 +76,8 @@ class WalletService {
 
       const recipient = recipientResult.rows[0];
 
-      // Lock sender wallet
+      // Lock sender wallet (created if this user never had one)
+      await client.query(ENSURE_WALLET_SQL, [fromUserId]);
       const senderResult = await client.query(
         `SELECT id, wallet_id, balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
         [fromUserId]
@@ -197,30 +173,19 @@ class WalletService {
     if (amount <= 0) throw new Error('Credit amount must be positive');
 
     return await db.transaction(async (client) => {
-      // Lock the wallet row for update to prevent race conditions
+      // Make sure the wallet exists, then lock it to prevent race conditions.
+      await client.query(ENSURE_WALLET_SQL, [userId]);
       const walletResult = await client.query(
         `SELECT id, balance, currency FROM wallets WHERE user_id = $1 FOR UPDATE`,
         [userId]
       );
-
-      let walletId: string;
-      let currentBalance: number;
-      let walletCurrency: string;
-
       if (walletResult.rows.length === 0) {
-        // Create wallet inside the transaction
-        const newWallet = await client.query(
-          `INSERT INTO wallets (user_id) VALUES ($1) RETURNING id, balance, currency`,
-          [userId]
-        );
-        walletId = newWallet.rows[0].id;
-        currentBalance = 0;
-        walletCurrency = newWallet.rows[0].currency;
-      } else {
-        walletId = walletResult.rows[0].id;
-        currentBalance = parseFloat(walletResult.rows[0].balance);
-        walletCurrency = walletResult.rows[0].currency;
+        throw new Error('User not found');
       }
+
+      const walletId: string = walletResult.rows[0].id;
+      const currentBalance = parseFloat(walletResult.rows[0].balance);
+      const walletCurrency: string = walletResult.rows[0].currency;
 
       // Convert currency if needed
       let creditAmount = amount;
@@ -271,14 +236,15 @@ class WalletService {
     if (amount <= 0) throw new Error('Debit amount must be positive');
 
     return await db.transaction(async (client) => {
-      // Lock the wallet row
+      // Make sure the wallet exists, then lock it
+      await client.query(ENSURE_WALLET_SQL, [userId]);
       const walletResult = await client.query(
         `SELECT id, balance FROM wallets WHERE user_id = $1 FOR UPDATE`,
         [userId]
       );
 
       if (walletResult.rows.length === 0) {
-        throw new Error('Wallet not found');
+        throw new Error('User not found');
       }
 
       const walletId = walletResult.rows[0].id;

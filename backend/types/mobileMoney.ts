@@ -74,6 +74,14 @@ export interface MobileMoneyCallbackPayload {
   rawPayload: Record<string, any>;
 }
 
+/** Extra context some providers need to look a payment up (e.g. Airtel's X-Country / X-Currency). */
+export interface MobileMoneyStatusContext {
+  /** ISO 3166-1 alpha-2 country the payment was routed to */
+  country?: string;
+  /** ISO 4217 currency the payment was requested in */
+  currency?: string;
+}
+
 // ─── Provider Client Interface ───────────────────────────────────────────────
 
 export interface MobileMoneyProvider {
@@ -81,10 +89,20 @@ export interface MobileMoneyProvider {
   readonly provider: PaymentProvider;
   /** Human-readable name */
   readonly displayName: string;
+  /**
+   * ISO 3166-1 alpha-2 countries this deployment's credentials can collect in.
+   * Provider credentials are issued per country (MTN target environment,
+   * Safaricom short code, Airtel OpCo app), so a number that routes to this
+   * provider in any other country must be rejected, not sent.
+   */
+  readonly supportedCountries: ReadonlySet<string>;
   /** Request a payment from a customer */
   requestPayment(request: MobileMoneyPaymentRequest): Promise<MobileMoneyPaymentResponse>;
-  /** Check the status of a payment */
-  getPaymentStatus(providerTransactionId: string): Promise<MobileMoneyStatusResponse>;
+  /**
+   * Check the status of a payment. Throws when the status cannot be determined
+   * (network/auth error); it must never report 'failed' for an unknown outcome.
+   */
+  getPaymentStatus(providerTransactionId: string, context?: MobileMoneyStatusContext): Promise<MobileMoneyStatusResponse>;
   /** Validate and parse a webhook/callback payload */
   parseCallback(payload: Record<string, any>, headers?: Record<string, string>): MobileMoneyCallbackPayload | null;
   /** Check if the provider is configured and available */

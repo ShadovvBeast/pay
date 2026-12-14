@@ -29,6 +29,8 @@ export interface AmountInputProps {
   isLoading?: boolean;
   error?: string;
   autoFocus?: boolean;
+  /** Largest amount accepted (defaults to the card limit, 999,999.99). */
+  max?: number;
 }
 
 export interface QRCodeDisplayProps {

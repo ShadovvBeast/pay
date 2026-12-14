@@ -4,7 +4,7 @@ import { AmountInputProps } from '../types/payment';
 const SYM: Record<string, string> = { ILS: '₪', USD: '$', EUR: '€', UGX: 'USh' };
 const NAME: Record<string, string> = { ILS: 'Israeli Shekel', USD: 'US Dollar', EUR: 'Euro', UGX: 'Ugandan Shilling' };
 
-export const AmountInput: React.FC<AmountInputProps> = ({ value, onChange, onSubmit, currency, isLoading = false, error, autoFocus = true }) => {
+export const AmountInput: React.FC<AmountInputProps> = ({ value, onChange, onSubmit, currency, isLoading = false, error, autoFocus = true, max = 999999.99 }) => {
   const [display, setDisplay] = useState(value);
   const [focused, setFocused] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -19,7 +19,7 @@ export const AmountInput: React.FC<AmountInputProps> = ({ value, onChange, onSub
     const n = parseFloat(v.replace(/[^\d.]/g, ''));
     if (isNaN(n)) return 'Enter a valid amount';
     if (n <= 0) return 'Must be greater than 0';
-    if (n > 999999.99) return 'Cannot exceed 999,999.99';
+    if (n > max) return `Cannot exceed ${max.toLocaleString('en-US')}`;
     const dec = v.split('.')[1];
     if (dec && dec.length > 2) return 'Max 2 decimal places';
     return null;

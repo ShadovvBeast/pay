@@ -20,10 +20,17 @@ import type {
   MobileMoneyStatus,
   MpesaConfig,
 } from '../types/mobileMoney.js';
+import { parseCountryList } from './phoneRouter.js';
 
 export class MpesaClient implements MobileMoneyProvider {
   readonly provider = 'mpesa' as const;
   readonly displayName = 'M-Pesa';
+  /**
+   * Daraja (Safaricom) only collects from Kenyan numbers on the configured
+   * short code. Off by default: Uganda is the launch market. Set
+   * MPESA_COUNTRIES=KE to enable later.
+   */
+  readonly supportedCountries = parseCountryList(process.env.MPESA_COUNTRIES, []);
 
   private config: MpesaConfig;
   private accessToken: string | null = null;
@@ -102,6 +109,18 @@ export class MpesaClient implements MobileMoneyProvider {
       };
     }
 
+    // M-Pesa only accepts whole amounts. Refuse rather than silently charging
+    // the customer a different amount from the one recorded on the transaction.
+    if (!Number.isInteger(request.amount)) {
+      return {
+        success: false,
+        providerTransactionId: '',
+        status: 'failed',
+        error: 'M-Pesa only accepts whole amounts (no decimals)',
+        errorCode: 'INVALID_AMOUNT',
+      };
+    }
+
     try {
       const token = await this.getAccessToken();
       const timestamp = this.getTimestamp();
@@ -115,7 +134,7 @@ export class MpesaClient implements MobileMoneyProvider {
         Password: password,
         Timestamp: timestamp,
         TransactionType: 'CustomerPayBillOnline',
-        Amount: Math.ceil(request.amount), // M-Pesa only accepts whole numbers
+        Amount: request.amount,
         PartyA: phone,
         PartyB: this.config.businessShortCode,
         PhoneNumber: phone,
@@ -208,6 +227,9 @@ export class MpesaClient implements MobileMoneyProvider {
       );
 
       if (!response.ok) {
+        // Daraja answers HTTP 500 / errorCode 500.001.1001 while the customer
+        // has not yet responded to the prompt. That is "still pending", so we
+        // throw and the caller keeps the transaction as it is.
         const errorText = await response.text();
         console.error('M-Pesa status query error:', response.status, errorText);
         throw new Error(`Status query failed: ${response.status}`);
@@ -218,12 +240,12 @@ export class MpesaClient implements MobileMoneyProvider {
         ResponseDescription?: string;
         MerchantRequestID?: string;
         CheckoutRequestID?: string;
-        ResultCode?: string;
+        ResultCode?: string | number;
         ResultDesc?: string;
       };
 
       return {
-        status: this.mapMpesaResultCode(data.ResultCode || ''),
+        status: this.mapMpesaResultCode(data.ResultCode == null ? '' : String(data.ResultCode)),
         providerTransactionId,
         metadata: {
           merchantRequestId: data.MerchantRequestID,
@@ -232,12 +254,9 @@ export class MpesaClient implements MobileMoneyProvider {
         },
       };
     } catch (error) {
+      // Unknown outcome: let the caller keep the transaction pending.
       console.error('M-Pesa getPaymentStatus error:', error);
-      return {
-        status: 'failed',
-        providerTransactionId,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      };
+      throw error;
     }
   }
 
@@ -303,15 +322,12 @@ export class MpesaClient implements MobileMoneyProvider {
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
 
+  /** Daraja timestamps are YYYYMMDDHHmmss in Kenyan time (EAT, UTC+3, no DST). */
   private getTimestamp(): string {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = String(now.getMonth() + 1).padStart(2, '0');
-    const day = String(now.getDate()).padStart(2, '0');
-    const hours = String(now.getHours()).padStart(2, '0');
-    const minutes = String(now.getMinutes()).padStart(2, '0');
-    const seconds = String(now.getSeconds()).padStart(2, '0');
-    return `${year}${month}${day}${hours}${minutes}${seconds}`;
+    const eat = new Date(Date.now() + 3 * 60 * 60 * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${eat.getUTCFullYear()}${pad(eat.getUTCMonth() + 1)}${pad(eat.getUTCDate())}`
+      + `${pad(eat.getUTCHours())}${pad(eat.getUTCMinutes())}${pad(eat.getUTCSeconds())}`;
   }
 
   private generatePassword(timestamp: string): string {
@@ -320,18 +336,21 @@ export class MpesaClient implements MobileMoneyProvider {
   }
 
   private mapMpesaResultCode(resultCode: string): MobileMoneyStatus {
+    // No ResultCode yet means the customer has not answered the prompt.
+    if (resultCode === '' || resultCode === 'undefined') return 'pending';
+
     const codeMap: Record<string, MobileMoneyStatus> = {
       '0': 'completed',           // Success
       '1': 'insufficient_funds',  // Insufficient balance
       '1032': 'cancelled',        // Request cancelled by user
-      '1037': 'timeout',          // DS timeout
+      '1037': 'timeout',          // DS timeout / phone unreachable
+      '1019': 'timeout',          // Transaction expired
       '2001': 'failed',           // Wrong PIN
       '1001': 'failed',           // Unable to lock subscriber
-      '1019': 'timeout',          // Transaction expired
-      '1': 'failed',              // General failure
       '17': 'failed',             // Internal failure
     };
 
+    // Any other ResultCode is a final, unsuccessful outcome.
     return codeMap[resultCode] || 'failed';
   }
 }

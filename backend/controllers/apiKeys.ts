@@ -9,6 +9,7 @@ import type {
   ApiKeyPermission 
 } from '../types/index.js';
 import { db } from '../services/database.js';
+import { providerRegistry } from '../services/providerRegistry.js';
 
 // Request types
 interface CreateApiKeyRequest {
@@ -145,6 +146,20 @@ export const apiKeyController = new Elysia({ prefix: '/api-keys' })
           };
           return errorResponse;
         }
+      }
+
+      // Mobile money keys only make sense once mobile money is switched on.
+      if ((requestData as any).paymentMethod === 'mobile_money' && !providerRegistry.isEnabled()) {
+        set.status = 422;
+        const errorResponse: ErrorResponse = {
+          error: {
+            code: 'MOBILE_MONEY_DISABLED',
+            message: 'Mobile money is coming soon. Create a card key for now.'
+          },
+          timestamp: new Date().toISOString(),
+          requestId: crypto.randomUUID()
+        };
+        return errorResponse;
       }
 
       const createData: CreateApiKeyData = {

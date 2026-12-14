@@ -21,10 +21,13 @@ import type {
   MobileMoneyStatus,
   MtnMomoConfig,
 } from '../types/mobileMoney.js';
+import { parseCountryList } from './phoneRouter.js';
 
 export class MtnMomoClient implements MobileMoneyProvider {
   readonly provider = 'mtn_momo' as const;
   readonly displayName = 'MTN Mobile Money';
+  /** One MoMo API user serves one target environment (e.g. mtnuganda), i.e. one country. */
+  readonly supportedCountries = parseCountryList(process.env.MTN_MOMO_COUNTRIES, ['UG']);
 
   private config: MtnMomoConfig;
   private accessToken: string | null = null;
@@ -95,7 +98,8 @@ export class MtnMomoClient implements MobileMoneyProvider {
 
       const body = {
         amount: String(request.amount),
-        currency: request.currency,
+        // The MoMo sandbox only accepts EUR; production (mtnuganda) takes UGX.
+        currency: this.config.targetEnvironment === 'sandbox' ? 'EUR' : request.currency,
         externalId: request.externalId,
         payer: {
           partyIdType: 'MSISDN',
@@ -209,12 +213,9 @@ export class MtnMomoClient implements MobileMoneyProvider {
         },
       };
     } catch (error) {
+      // Unknown outcome: let the caller keep the transaction pending.
       console.error('MTN MoMo getPaymentStatus error:', error);
-      return {
-        status: 'failed',
-        providerTransactionId,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      };
+      throw error;
     }
   }
 
@@ -268,7 +269,8 @@ export class MtnMomoClient implements MobileMoneyProvider {
       'EXPIRED': 'timeout',
     };
 
-    return statusMap[status?.toUpperCase()] || 'failed';
+    // Anything unrecognised is treated as still in flight, never as failed.
+    return statusMap[status?.toUpperCase()] || 'pending';
   }
 }
 

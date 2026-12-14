@@ -1,6 +1,8 @@
 import { Elysia, t } from 'elysia';
-import { apiKeyAuth, logApiUsage } from '../middleware/apiAuth.js';
+import { apiKeyAuth, logApiUsage, requirePermission } from '../middleware/apiAuth.js';
 import { paymentService } from '../services/payment.js';
+import { regionalCurrency } from '../services/regionalCurrency.js';
+import { MobileMoneyError } from '../services/providerRegistry.js';
 import { userRepository } from '../services/repository.js';
 import type { 
   PublicCreatePaymentRequest,
@@ -9,6 +11,84 @@ import type {
   PublicErrorResponse,
   ApiKey
 } from '../types/index.js';
+
+/**
+ * Public API Controller
+ * Handles API key authenticated requests for external integrations
+ */
+/**
+ * SB0S Galaxy fixed-price pre-order checkout.
+ *
+ * Isolated in its own Elysia instance so the apiKeyAuth('galaxy','checkout')
+ * guard is scoped ONLY to this route and does not leak onto /payments. (Elysia
+ * applies a chained .use(derive) guard to sibling routes on the same instance,
+ * which is why this must be a separate mounted app.)
+ *
+ * This route is the only permission granted to the SB0S browser (publishable)
+ * key. Prices, description, return URLs, provider callback, and currency
+ * routing are all fixed server-side here — the client only chooses country + plan.
+ */
+export const galaxyController = new Elysia({ prefix: '/v1' })
+  .use(logApiUsage)
+  .use(apiKeyAuth('galaxy', 'checkout'))
+  .post('/galaxy/checkout', async ({ body, apiKey, requestId, set }) => {
+    const key = apiKey as ApiKey;
+    requirePermission(key, 'galaxy', 'checkout', requestId);
+    const input = body as { country?: string; plan?: string; termsAccepted?: boolean; privacyAccepted?: boolean; termsVersion?: string; privacyVersion?: string };
+    if (!key?.userId || !key.publicCheckoutOnly) {
+      set.status = 403;
+      return { error: { code: 'FORBIDDEN', message: 'This key cannot create Galaxy checkout sessions.', type: 'authentication_error' }, timestamp: new Date().toISOString(), requestId };
+    }
+    if (!input.termsAccepted || !input.privacyAccepted || input.termsVersion !== 'galaxy-preorder-2026-09-27' || input.privacyVersion !== 'sb0s-privacy-2026-09-27') {
+      set.status = 400;
+      return { error: { code: 'CONSENT_REQUIRED', message: 'Accept the current pre-order terms and privacy notice to continue.', type: 'invalid_request' }, timestamp: new Date().toISOString(), requestId };
+    }
+    if (!['IL', 'UG', 'IN', 'US', 'GB', 'CA', 'AU', 'DE', 'FR', 'JP', 'AE'].includes(input.country || '') && !/^[A-Z]{2}$/.test(input.country || '')) {
+      set.status = 400;
+      return { error: { code: 'INVALID_COUNTRY', message: 'Choose a valid country to see the applicable price.', type: 'invalid_request' }, timestamp: new Date().toISOString(), requestId };
+    }
+    if (input.plan !== 'monthly' && input.plan !== 'annual') {
+      set.status = 400;
+      return { error: { code: 'INVALID_PLAN', message: 'Choose a monthly or annual one-time licence.', type: 'invalid_request' }, timestamp: new Date().toISOString(), requestId };
+    }
+
+    const currency = regionalCurrency(input.country!);
+    const prices = currency === 'ILS' ? { monthly: 60, annual: 600 } : { monthly: 80000, annual: 800000 };
+    const amount = prices[input.plan];
+    const merchant = await userRepository.findById(key.userId);
+    if (!merchant) {
+      set.status = 404;
+      return { error: { code: 'MERCHANT_NOT_FOUND', message: 'SB0 Pay merchant configuration is unavailable.', type: 'api_error' }, timestamp: new Date().toISOString(), requestId };
+    }
+
+    try {
+      const result = await paymentService.createPayment(merchant, {
+        amount,
+        currency,
+        customerCountry: input.country,
+        language: input.country === 'IL' ? 'he' : 'en',
+        description: `SB0S Galaxy ${input.plan === 'annual' ? '12-month' : '1-month'} pre-order licence`,
+        paymentMethod: 'card',
+        lineItems: [{ name: `SB0S Galaxy ${input.plan === 'annual' ? '12-month' : '1-month'} pre-order licence`, price: amount, quantity: 1, includesVat: true }],
+        checkoutConsent: {
+          accepted: true,
+          termsVersion: input.termsVersion,
+          privacyVersion: input.privacyVersion,
+          productSchedule: { product: 'SB0S Galaxy', plan: input.plan, oneTimePayment: true, automaticRenewal: false, releaseTarget: 'mid-October 2026 estimate' },
+        },
+        successUrl: 'https://sb0s.com/galaxy/confirmed/',
+        cancelUrl: 'https://sb0s.com/galaxy/#preorder',
+        webhookUrl: `${process.env.BACKEND_URL || 'https://pay-be.sb0.tech'}/payments/webhook`,
+        metadata: { product: 'sb0s-galaxy', plan: input.plan, country: input.country },
+      }, key.id);
+      set.status = 201;
+      return { id: result.transaction.id, paymentUrl: result.paymentUrl, amount, currency, plan: input.plan, provider: 'sb0-pay', next: 'allpay-hosted-checkout' };
+    } catch (error) {
+      console.error('Galaxy checkout creation failed', error instanceof Error ? error.message : 'unknown');
+      set.status = 502;
+      return { error: { code: 'CHECKOUT_UNAVAILABLE', message: 'Secure checkout could not be started. Please try again shortly.', type: 'api_error' }, timestamp: new Date().toISOString(), requestId };
+    }
+  });
 
 /**
  * Public API Controller
@@ -39,8 +119,11 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
         return errorResponse;
       }
 
+      // Enforce the payments:create permission for this route.
+      requirePermission(authApiKey, 'payments', 'create', requestId);
+
       // Enforce payment method restriction
-      const requestedMethod = paymentData.paymentMethod || 'card';
+      const requestedMethod: string = paymentData.paymentMethod || 'card';
       const keyMethod = authApiKey.paymentMethod || 'card';
 
       if (keyMethod === 'card' && (requestedMethod === 'mobile_money' || requestedMethod === 'mtn_momo' || requestedMethod === 'airtel_money' || requestedMethod === 'mpesa')) {
@@ -88,8 +171,18 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
         return errorResponse;
       }
 
-      // Use user's currency if not specified
-      const currency = paymentData.currency || currentUser.merchantConfig.currency;
+      // The key decides the rail: a card key always takes cards (a customerPhone
+      // is just contact info), a mobile_money key always uses mobile money.
+      const effectiveMethod: 'card' | 'mobile_money' = keyMethod === 'mobile_money' ? 'mobile_money' : 'card';
+
+      // Use user's currency if not specified. When a customerCountry is given,
+      // route the currency regionally (IL => ILS, else UGX). Mobile money takes
+      // its currency from the customer's network, so no merchant default there.
+      const currency = paymentData.currency || (effectiveMethod === 'mobile_money'
+        ? undefined
+        : paymentData.customerCountry
+          ? regionalCurrency(paymentData.customerCountry)
+          : currentUser.merchantConfig.currency);
       
       // Use user's language if not specified
       const language = paymentData.language || currentUser.merchantConfig.language;
@@ -154,10 +247,12 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
       // Create enhanced payment data
       const enhancedPaymentData = {
         amount: paymentData.amount,
+        customerCountry: paymentData.customerCountry,
+        checkoutConsent: paymentData.checkoutConsent,
         currency: currency,
         language: language,
         description: paymentData.description,
-        paymentMethod: paymentData.paymentMethod || 'auto',
+        paymentMethod: effectiveMethod,
         lineItems: paymentData.lineItems,
         customerEmail: paymentData.customerEmail,
         customerName: paymentData.customerName,
@@ -204,7 +299,15 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
       console.error('Public API payment creation error:', error);
       
       // Handle specific error types
+      if (error instanceof MobileMoneyError) {
+        set.status = error.httpStatus;
+        return { error: { code: error.code, message: error.message, type: 'invalid_request' }, timestamp: new Date().toISOString(), requestId };
+      }
       if (error instanceof Error) {
+        if (/^(Invalid |Unsupported card currency)/.test(error.message)) {
+          set.status = 400;
+          return { error: { code: 'INVALID_PAYMENT_CONFIGURATION', message: error.message, type: 'invalid_request' }, timestamp: new Date().toISOString(), requestId };
+        }
         if (error.message.includes('Amount must be') || error.message.includes('Amount exceeds')) {
           set.status = 400;
           const errorResponse: PublicErrorResponse = {
@@ -248,8 +351,16 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
     }
   }, {
     body: t.Object({
-      amount: t.Number({ minimum: 0.01, maximum: 999999.99 }),
+      // Sanity cap only; per-rail limits are enforced in paymentService.
+      amount: t.Number({ minimum: 0.01, maximum: 100000000 }),
       currency: t.Optional(t.String({ pattern: '^[A-Z]{3}$' })),
+      customerCountry: t.Optional(t.String({ pattern: '^[A-Z]{2}$' })),
+      checkoutConsent: t.Optional(t.Object({
+        accepted: t.Literal(true),
+        termsVersion: t.String({ minLength: 1, maxLength: 100 }),
+        privacyVersion: t.String({ minLength: 1, maxLength: 100 }),
+        productSchedule: t.Record(t.String(), t.Unknown())
+      })),
       language: t.Optional(t.String({ pattern: '^(he|en|ar|ru|auto)$' })),
       description: t.Optional(t.String({ maxLength: 255 })),
       paymentMethod: t.Optional(t.String({ pattern: '^(card|mobile_money|auto)$' })),
@@ -283,6 +394,7 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
   .get('/payments/:id', async ({ params, apiKey, requestId, set }) => {
     try {
       const authApiKey = apiKey as ApiKey;
+      requirePermission(authApiKey, 'payments', 'read', requestId);
       const paymentId = params.id;
 
       // Validate API key is properly set
@@ -371,6 +483,7 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
   .get('/payments', async ({ query, apiKey, requestId, set }) => {
     try {
       const authApiKey = apiKey as ApiKey;
+      requirePermission(authApiKey, 'payments', 'read', requestId);
       
       // Validate API key is properly set
       if (!authApiKey || !authApiKey.userId) {
@@ -442,6 +555,7 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
   .post('/payments/:id/refund', async ({ params, body, apiKey, requestId, set }) => {
     try {
       const authApiKey = apiKey as ApiKey;
+      requirePermission(authApiKey, 'payments', 'update', requestId);
       const paymentId = params.id;
       const refundData = body as { amount?: number };
 
@@ -553,6 +667,7 @@ export const publicApiController = new Elysia({ prefix: '/v1' })
   .post('/payments/:id/cancel', async ({ params, apiKey, requestId, set }) => {
     try {
       const authApiKey = apiKey as ApiKey;
+      requirePermission(authApiKey, 'payments', 'update', requestId);
       const paymentId = params.id;
 
       // Validate API key is properly set
