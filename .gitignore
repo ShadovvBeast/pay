@@ -82,3 +82,6 @@ Thumbs.db
 
 # Frontend design iterations
 frontend_V3/
+
+# Firebase CLI local deploy cache
+.firebase/
