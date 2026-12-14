@@ -549,6 +549,16 @@ export class PaymentService {
         // Credit wallet when payment is completed
         if (newStatus === 'completed' && transaction.status !== 'completed') {
           try {
+            const assetCode = 'FIAT_CARD';
+            await walletService.creditAsset(
+              transaction.userId,
+              assetCode,
+              transaction.amount,
+              'payment',
+              transaction.id,
+              `Payment received – ${transaction.description || transaction.id}`
+            );
+            // Also credit legacy wallet for backward compat
             await walletService.credit(
               transaction.userId,
               transaction.amount,
@@ -557,7 +567,7 @@ export class PaymentService {
               `Payment received – ${transaction.description || transaction.id}`,
               transaction.currency
             );
-            console.log(`Wallet credited ${transaction.amount} ${transaction.currency} for user ${transaction.userId}`);
+            console.log(`Wallet credited ${transaction.amount} ${transaction.currency} (${assetCode}) for user ${transaction.userId}`);
           } catch (walletError) {
             console.error('Failed to credit wallet:', walletError);
             // Don't fail the webhook — the payment status is already updated
@@ -728,15 +738,12 @@ export class PaymentService {
     console.log(`Transaction ${transaction.id} ${newStatus} via ${provider}`);
 
     if (newStatus === 'completed') {
+      const description = `${provider} payment received – ${updated.id}`;
       try {
-        await walletService.credit(
-          updated.userId,
-          updated.amount,
-          'payment',
-          updated.id,
-          `${provider} payment received – ${updated.id}`,
-          updated.currency
-        );
+        // Multi-asset balance (from master's multi-asset wallet)…
+        await walletService.creditAsset(updated.userId, 'FIAT_MOMO', updated.amount, 'payment', updated.id, description);
+        // …and the legacy wallet balance, for backward compatibility.
+        await walletService.credit(updated.userId, updated.amount, 'payment', updated.id, description, updated.currency);
       } catch (walletError) {
         console.error(`Failed to credit wallet for ${updated.id}:`, walletError);
       }

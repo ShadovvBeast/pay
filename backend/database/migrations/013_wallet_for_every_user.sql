@@ -1,4 +1,4 @@
--- Migration: 011_wallet_for_every_user
+-- Migration: 013_wallet_for_every_user
 -- Description: Guarantee every user has exactly one wallet.
 --
 -- Before this, wallets were created lazily on first wallet-page visit, and the
