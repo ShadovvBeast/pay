@@ -30,6 +30,6 @@ jobs:
       - uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_SBZERO }}
-          projectId: sbzero
-          target: sb0pay
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_SB0PAY_PROD }}
+          projectId: sb0pay-prod
+          target: sb0pay-app
